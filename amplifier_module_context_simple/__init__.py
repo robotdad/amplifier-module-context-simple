@@ -48,6 +48,8 @@ async def mount(coordinator: ModuleCoordinator, config: dict[str, Any] | None = 
             - compaction_notice_verbosity: Notice detail level - "minimal", "normal", "verbose" (default: "normal")
             - compaction_notice_min_level: Only show notice if compaction level >= this (default: 1)
             - output_reserve_fraction: Fraction of max_output_tokens to reserve for responses (default: 0.5)
+            - image_token_estimate: Flat token estimate per image content block, used instead of
+              stringifying base64 image data (default: 1600)
 
     Returns:
         Optional cleanup function
@@ -67,6 +69,7 @@ async def mount(coordinator: ModuleCoordinator, config: dict[str, Any] | None = 
         compaction_notice_verbosity=config.get("compaction_notice_verbosity", "normal"),
         compaction_notice_min_level=config.get("compaction_notice_min_level", 1),
         output_reserve_fraction=config.get("output_reserve_fraction", 0.5),
+        image_token_estimate=config.get("image_token_estimate", 1600),
         hooks=getattr(coordinator, "hooks", None),
     )
     await coordinator.mount("context", context)
@@ -121,6 +124,7 @@ class SimpleContextManager:
         compaction_notice_verbosity: str = "normal",
         compaction_notice_min_level: int = 1,
         output_reserve_fraction: float = 0.5,
+        image_token_estimate: int = 1600,
         hooks: Any = None,
     ):
         """
@@ -140,6 +144,10 @@ class SimpleContextManager:
             output_reserve_fraction: Fraction of max_output_tokens to reserve for
                 responses (0.0-1.0, default: 0.5). Lower values give more context
                 budget at the cost of less headroom for long responses.
+            image_token_estimate: Flat per-image-block token estimate used by the
+                size-aware token estimator instead of stringifying base64 image
+                data (default: 1600 -- a safe upper bound approximating Anthropic's
+                ~(width*height)/750 image tokenization model).
             hooks: Optional hooks instance for emitting observability events
         """
         self.messages: list[dict[str, Any]] = []
@@ -154,6 +162,7 @@ class SimpleContextManager:
         self.compaction_notice_verbosity = compaction_notice_verbosity
         self.compaction_notice_min_level = compaction_notice_min_level
         self.output_reserve_fraction = output_reserve_fraction
+        self.image_token_estimate = image_token_estimate
         self._hooks = hooks
         self._last_compaction_stats: dict[str, Any] | None = None
         self._system_prompt_factory: Callable[[], Awaitable[str]] | None = None
@@ -835,7 +844,8 @@ class SimpleContextManager:
 
             # Update token estimate after each removal decision
             removed_tokens = sum(
-                len(str(messages[idx])) // 4 for idx in indices_to_remove
+                self._estimate_message_tokens(messages[idx])
+                for idx in indices_to_remove
             )
             current_tokens = self._estimate_tokens(messages) - removed_tokens
 
@@ -1223,5 +1233,65 @@ Note: This compaction is ephemeral (affects only this request). Full history is 
         return self.max_tokens
 
     def _estimate_tokens(self, messages: list[dict[str, Any]]) -> int:
-        """Rough token estimation (chars / 4)."""
-        return sum(len(str(msg)) // 4 for msg in messages)
+        """Rough token estimation (chars / 4), size-aware for image content blocks."""
+        return sum(self._estimate_message_tokens(msg) for msg in messages)
+
+    def _estimate_message_tokens(self, msg: dict[str, Any]) -> int:
+        """Estimate tokens for a single message, size-aware for image content blocks.
+
+        ADDITIVE / back-compat guarantee: this only changes behavior for messages
+        whose `content` is a list containing at least one image content block
+        (`{"type": "image", ...}`). Every other message (string content, list
+        content with no image block, or anything else) returns EXACTLY the
+        original flat estimate `len(str(msg)) // 4`.
+
+        Rationale: stringifying a message that carries a base64-encoded image
+        counts every base64 character as if it were text (~4 chars/token),
+        wildly over-counting tokens (a 20,000-char base64 blob would count as
+        ~5,000 tokens instead of the ~1,600 tokens a real image costs). This
+        over-count can trigger premature compaction. Instead, image blocks are
+        costed at a flat `self.image_token_estimate` (default: 1600 -- a safe
+        upper bound approximating Anthropic's ~(width*height)/750 image
+        tokenization model), and text blocks are costed by their actual text
+        length, never by stringifying raw binary/base64 payloads.
+
+        Args:
+            msg: A single message dict (as stored in self.messages).
+
+        Returns:
+            Estimated token count for this message.
+        """
+        content = msg.get("content")
+        if isinstance(content, list) and any(
+            isinstance(block, dict) and block.get("type") == "image"
+            for block in content
+        ):
+            total = 0
+            for block in content:
+                if not isinstance(block, dict):
+                    # Unexpected block shape - fall back to stringifying just
+                    # this block (still far cheaper than stringifying the
+                    # whole message, and won't happen in practice).
+                    total += len(str(block)) // 4
+                    continue
+
+                block_type = block.get("type")
+                if block_type == "image":
+                    total += self.image_token_estimate
+                elif block_type == "text":
+                    total += len(block.get("text", "")) // 4
+                else:
+                    # Unknown block type (e.g. tool_use, thinking) - fall back
+                    # to stringifying just that block. Non-image blocks are
+                    # not expected to carry large binary payloads.
+                    total += len(str(block)) // 4
+
+            # Small fixed overhead for the message envelope (role, name,
+            # tool_call_id, metadata, etc.) - everything except `content`.
+            envelope = {k: v for k, v in msg.items() if k != "content"}
+            total += len(str(envelope)) // 4
+            return total
+
+        # Back-compat path: identical to the original flat estimate for every
+        # message that isn't carrying an image content block.
+        return len(str(msg)) // 4
